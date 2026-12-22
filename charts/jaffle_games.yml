@@ -1,0 +1,87 @@
+title: Jaffle Games Portfolio
+text: "Data from Aug 2025 to Aug 5, 2026 (August 2026 is partial). Net revenue is gross less storefront fees, with refunds and chargebacks subtracted."
+source: jaffle
+
+queries:
+  tx:
+    sql: |
+      SELECT t.player_id, ti.title_name,
+        date_trunc('month', timezone('UTC', timezone('America/New_York', CAST(t.transaction_at AS TIMESTAMP)))) AS month,
+        CASE WHEN s.sku_category = 'battle_pass' OR t.transaction_type = 'season_pass' THEN 'Season pass'
+             WHEN s.sku_category IN ('cosmetic', 'currency_pack') THEN 'IAP'
+             ELSE 'Premium and DLC' END AS stream,
+        CASE WHEN t.transaction_type IN ('refund', 'chargeback') THEN -1 ELSE 1 END
+          * (t.gross_amount_usd - t.platform_fee_usd) AS net
+      FROM transactions t
+      JOIN titles ti ON ti.title_id = t.title_id
+      LEFT JOIN skus s ON s.sku_id = t.sku_id
+  sessions:
+    sql: |
+      SELECT DISTINCT session_id, player_id, title_id, app_version,
+        CAST(session_start_at AS TIMESTAMP) AS started_at, duration_seconds, crashed_flag
+      FROM play_sessions
+  revenue_stream:
+    sql: SELECT month, stream, SUM(net) AS net_revenue FROM {{ queries.tx }} GROUP BY 1, 2 ORDER BY 1, 2
+    formats: {net_revenue: currency_whole}
+  revenue_title:
+    sql: SELECT title_name AS title, SUM(net) AS net_revenue FROM {{ queries.tx }} GROUP BY 1 ORDER BY 2 DESC
+    formats: {net_revenue: currency_whole}
+  revenue_title_month:
+    sql: SELECT strftime(month, '%Y-%m') AS month, title_name AS title, SUM(net) AS net_revenue FROM {{ queries.tx }} GROUP BY 1, 2 ORDER BY 1, 2
+    formats: {net_revenue: currency_whole}
+  mau:
+    sql: |
+      SELECT strftime(sessions.started_at, '%Y-%m') AS month, t.title_name AS title, COUNT(DISTINCT sessions.player_id) AS active_players
+      FROM {{ queries.sessions }} JOIN titles t ON t.title_id = sessions.title_id
+      GROUP BY 1, 2 ORDER BY 1, 2
+  concentration:
+    sql: |
+      WITH p AS (SELECT player_id, SUM(net) AS net FROM {{ queries.tx }} WHERE stream = 'IAP' GROUP BY 1),
+      r AS (SELECT net, ROW_NUMBER() OVER (ORDER BY net DESC, player_id) AS n, COUNT(*) OVER () AS c, SUM(net) OVER () AS total FROM p),
+      g AS (SELECT UNNEST([5, 10, 25, 50]) AS pct)
+      SELECT 'Top ' || pct || '%' AS payers, SUM(net) / MAX(total) AS share_of_iap
+      FROM g JOIN r ON r.n <= CEIL(r.c * pct / 100.0)
+      GROUP BY pct ORDER BY pct
+    formats: {share_of_iap: percent}
+  retention:
+    sql: |
+      WITH p AS (
+        SELECT player_id, replace(lower(trim(acquisition_channel)), ' ', '_') AS channel, CAST(registered_at AS TIMESTAMP) AS reg
+        FROM players),
+      f AS (
+        SELECT p.player_id, p.channel, COUNT(sessions.session_id) > 0 AS kept
+        FROM p LEFT JOIN {{ queries.sessions }} ON sessions.player_id = p.player_id
+          AND sessions.started_at >= p.reg + INTERVAL 30 DAY AND sessions.started_at < p.reg + INTERVAL 60 DAY
+        WHERE p.reg <= TIMESTAMP '2026-08-05' - INTERVAL 60 DAY
+        GROUP BY 1, 2)
+      SELECT channel, AVG(CAST(kept AS INT)) AS retention, COUNT(*) AS players FROM f GROUP BY 1 ORDER BY 2 DESC
+    formats: {retention: percent}
+    ignore: [WARN-REAGGREGATION]
+  releases_health:
+    sql: |
+      SELECT t.title_name AS title, r.app_version AS version, CAST(r.released_at AS DATE) AS released, r.release_type AS type,
+        COUNT(sessions.session_id) AS sessions,
+        AVG(CAST(sessions.crashed_flag AS INT)) AS crash_rate,
+        COUNT(DISTINCT sessions.player_id) AS players,
+        median(sessions.duration_seconds) / 60.0 AS median_minutes
+      FROM releases r JOIN titles t ON t.title_id = r.title_id
+      LEFT JOIN {{ queries.sessions }} ON sessions.title_id = r.title_id AND sessions.app_version = r.app_version
+      GROUP BY r.release_id, 1, 2, 3, 4 ORDER BY 1, 3
+    formats: {crash_rate: percent}
+
+charts:
+  stream: {type: bar, title: Net Revenue by Stream, query: revenue_stream, x: month, color: stream, y: net_revenue}
+  by_title: {type: bar, title: Net Revenue by Title, query: revenue_title, x: title, y: net_revenue}
+  mau: {type: heatmap, title: Monthly Active Players by Title, query: mau, x: month, y: title, color: active_players}
+  title_month: {type: heatmap, title: Monthly Net Revenue by Title, query: revenue_title_month, x: month, y: title, color: net_revenue}
+  concentration: {type: bar, title: Share of IAP Revenue From Top Payers, query: concentration, x: payers, y: share_of_iap, sort: {by: share_of_iap}}
+  retention: {type: bar, title: Day 30–59 Retention by Channel, query: retention, x: channel, y: retention}
+  releases: {type: table, title: Release Health, query: releases_health}
+
+rows:
+  - stream
+  - by_title
+  - mau
+  - title_month
+  - cols: [concentration, retention]
+  - releases
